@@ -1000,7 +1000,7 @@
                 <div class="grid grid-cols-2 sm:grid-cols-4 gap-2 text-center">
                   <div class="p-2 rounded bg-[#f8fafc] border border-[#d2dce6]">
                     <div class="text-[10px] text-slate-500">Kayıtlı Öğrenci</div>
-                    <div class="text-base font-black text-slate-800 font-mono">65</div>
+                    <div class="text-base font-black text-slate-800 font-mono" id="stat-roster-count">65</div>
                   </div>
                   <div class="p-2 rounded bg-emerald-50 border border-emerald-300">
                     <div class="text-[10px] text-emerald-800">Katılan (QR)</div>
@@ -1585,8 +1585,7 @@
       deskId: 'A-14',
       zone: 'Salon A',
       startTime: Date.now() - 6138000,
-      inBreak: false,
-      breakSecondsRemaining: 900
+      inBreak: false
     };
 
     const desks = [
@@ -1631,6 +1630,76 @@
       { id: 'D-05', zone: 'D', status: 'available', hasPower: true, user: null, breakTime: 0 }
     ];
 
+    /* ----------------------------------------------------
+       CAPACITY MODEL (SINGLE SOURCE OF TRUTH)
+       Mock denekler (36 masa) gerçek yerleşkenin bir örneğidir.
+       Koltuk istatistikleri sabit çarpanlarla değil, salon
+       kapasitelerinden türetilen tek bir modelden hesaplanır.
+       ---------------------------------------------------- */
+    const LIBRARY_CAPACITY = 1423;
+    const ZONE_CAPACITY = { A: 450, B: 420, C: 310, D: 243 };
+    const ZONE_SEAT_WEIGHT = (() => {
+      const weights = {};
+      Object.keys(ZONE_CAPACITY).forEach(zone => {
+        const count = desks.filter(d => d.zone === zone).length;
+        weights[zone] = count > 0 ? ZONE_CAPACITY[zone] / count : 0;
+      });
+      return weights;
+    })();
+
+    /* ----------------------------------------------------
+       SMALL SHARED HELPERS
+       ---------------------------------------------------- */
+    function escapeHtml(value) {
+      return String(value == null ? '' : value)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+    }
+
+    // Tek bir masayı boşa çıkarır; tüm serbest bırakma yolları buradan geçer.
+    function releaseDeskEntity(desk) {
+      if (!desk) return;
+      desk.status = 'available';
+      desk.user = null;
+      desk.breakTime = 0;
+    }
+
+    function addGhostLog(deskId, user, note) {
+      ghostLogs.unshift({
+        id: Date.now(),
+        time: new Date().toLocaleTimeString('tr-TR', { hour: '2-digit', minute: '2-digit' }),
+        desk: deskId,
+        user: user,
+        note: note
+      });
+      renderGhostLogs();
+    }
+
+    // Açık masa detay penceresi ilgili masayı gösteriyorsa kapatır (modal/state senkronu).
+    function closeDeskModalIfShowing(deskId) {
+      const modal = document.getElementById('modal-desk');
+      if (selectedDeskId === deskId && modal && !modal.classList.contains('hidden')) {
+        closeDeskModal();
+      }
+    }
+
+    function getSeatStats(list) {
+      let available = 0, ghost = 0;
+      list.forEach(d => {
+        const weight = ZONE_SEAT_WEIGHT[d.zone] || 0;
+        if (d.status === 'available') available += weight;
+        else if (d.status === 'ghost_warning') ghost += weight;
+      });
+      available = Math.round(available);
+      ghost = Math.round(ghost);
+      // Toplam her zaman LIBRARY_CAPACITY'ye eşit kalsın diye kalanı dolu kabul ediyoruz.
+      const occupied = Math.max(0, LIBRARY_CAPACITY - available - ghost);
+      return { available, occupied, ghost, total: LIBRARY_CAPACITY };
+    }
+
     const classrooms = [
       { id: 'Amfi-1', name: 'Büyük Mühendislik Amfisi', capacity: 180, current: 148, activeCourse: 'CENG 301 - Veri Tabanı', lecturer: 'Doç. Dr. Selin Doğan', status: 'Yoklama Sürüyor' },
       { id: 'Amfi-2', name: 'Hukuk Amfisi 2', capacity: 120, current: 48, activeCourse: 'LAW 204 - Ceza Hukuku', lecturer: 'Prof. Dr. Tarık Er', status: 'Ders Devam Ediyor' },
@@ -1659,7 +1728,7 @@
     ];
 
     const issuesList = [
-      { id: 101, loc: 'Salon B &bull; Masa B-14', type: 'Priz / Elektrik', desc: 'Type-C priz portunda temassızlık var.', status: 'open', priority: 'normal' },
+      { id: 101, loc: 'Salon B • Masa B-14', type: 'Priz / Elektrik', desc: 'Type-C priz portunda temassızlık var.', status: 'open', priority: 'normal' },
       { id: 102, loc: 'Salon A (Kuzey)', type: 'Klima', desc: 'Sessiz alan aşırı soğuk üflüyor, sıcaklık 19°C.', status: 'in_progress', priority: 'high' },
       { id: 103, loc: 'Amfi-1 Giriş', type: 'QR Etiket', desc: 'Sağ kapıdaki QR etiket yıpranmış, yenilenmeli.', status: 'resolved', priority: 'low' }
     ];
@@ -1753,19 +1822,25 @@
     /* ----------------------------------------------------
        DESK GRID RENDERING & FILTERING
        ---------------------------------------------------- */
-    function renderDesks() {
-      const grid = document.getElementById('desks-grid');
-      grid.innerHTML = '';
+    // Filtreleme mantığı ayrı ve saf bir fonksiyon: render'dan bağımsız test edilebilir.
+    function getFilteredDesks() {
+      const searchEl = document.getElementById('desk-search');
+      const query = (searchEl && searchEl.value ? searchEl.value : '').toLowerCase();
 
-      const query = (document.getElementById('desk-search').value || '').toLowerCase();
-
-      const filtered = desks.filter(d => {
+      return desks.filter(d => {
         if (currentZone !== 'all' && d.zone !== currentZone) return false;
         if (statusFilter !== 'all' && d.status !== statusFilter) return false;
         if (filterPowerOnly && !d.hasPower) return false;
         if (query && !d.id.toLowerCase().includes(query)) return false;
         return true;
       });
+    }
+
+    function renderDesks() {
+      const grid = document.getElementById('desks-grid');
+      grid.innerHTML = '';
+
+      const filtered = getFilteredDesks();
 
       if (filtered.length === 0) {
         grid.innerHTML = `
@@ -1773,12 +1848,13 @@
             Belirtilen kriterlere uygun çalışma masası bulunamadı.
           </div>
         `;
+        updateStatsSummary();
         return;
       }
 
       filtered.forEach(desk => {
         const isMine = studentSession.isSeated && studentSession.deskId === desk.id;
-        
+
         let tileTheme = 'desk-available';
         let statusBadge = '<span class="win7-badge win7-badge-green">Boş</span>';
 
@@ -1791,8 +1867,13 @@
         }
 
         if (isMine) {
-          tileTheme = 'desk-mine';
-          statusBadge = '<span class="win7-badge win7-badge-blue">Sizin</span>';
+          // Moladaki kendi masamız hayalet temasını ezmemeli: mola uyarısı görünür kalır.
+          if (desk.status === 'ghost_warning') {
+            statusBadge = `<span class="win7-badge win7-badge-amber">Sizin • Mola (${formatSeconds(desk.breakTime)})</span>`;
+          } else {
+            tileTheme = 'desk-mine';
+            statusBadge = '<span class="win7-badge win7-badge-blue">Sizin</span>';
+          }
         }
 
         const el = document.createElement('div');
@@ -1875,14 +1956,14 @@
     }
 
     function updateStatsSummary() {
-      const avail = desks.filter(d => d.status === 'available').length;
-      const occ = desks.filter(d => d.status === 'occupied').length;
-      const ghost = desks.filter(d => d.status === 'ghost_warning').length;
+      // Dashboard tüm yerleşkeyi temsil eder; filtreler bu özeti değiştirmez.
+      const stats = getSeatStats(desks);
 
-      document.getElementById('stat-available-count').innerHTML = `${avail * 28 + 14} <span class="text-xs font-normal text-slate-500">Masa</span>`;
-      document.getElementById('stat-occupied-count').innerHTML = `${occ * 31 + 45} <span class="text-xs font-normal text-slate-500">Kişi</span>`;
-      document.getElementById('stat-ghost-count').innerHTML = `${ghost * 12 + 6} <span class="text-xs font-normal text-slate-500">Masa</span>`;
-      document.getElementById('ghost-count-badge').innerText = `${ghost * 12 + 6}`;
+      const label = '<span class="text-xs font-normal text-slate-500">Koltuk</span>';
+      document.getElementById('stat-available-count').innerHTML = `${stats.available} ${label}`;
+      document.getElementById('stat-occupied-count').innerHTML = `${stats.occupied} <span class="text-xs font-normal text-slate-500">Kişi</span>`;
+      document.getElementById('stat-ghost-count').innerHTML = `${stats.ghost} ${label}`;
+      document.getElementById('ghost-count-badge').innerText = `${stats.ghost}`;
     }
 
     /* ----------------------------------------------------
@@ -1909,7 +1990,7 @@
 
       badge.className = 'w-12 h-12 rounded flex items-center justify-center text-lg font-black font-mono shadow border';
 
-      if (isMine) {
+      if (isMine && desk.status !== 'ghost_warning') {
         badge.classList.add('bg-blue-100', 'border-blue-400', 'text-blue-900');
         statusLabel.className = 'font-semibold text-blue-700';
         statusLabel.innerText = 'Sizin Masanız (Aktif Oturum)';
@@ -1927,11 +2008,15 @@
       } else if (desk.status === 'ghost_warning') {
         badge.classList.add('bg-amber-100', 'border-amber-400', 'text-amber-900');
         statusLabel.className = 'font-semibold text-amber-800';
-        statusLabel.innerText = '🟡 Hayalet İşgal / 15 Dk Mola İncelemesinde';
-        userLabel.innerText = desk.user || 'Kullanıcı Ayrıldı';
+        statusLabel.innerText = isMine
+          ? '🟡 Sizin Masanız • 15 Dk Mola İncelemesinde'
+          : '🟡 Hayalet İşgal / 15 Dk Mola İncelemesinde';
+        userLabel.innerText = isMine ? 'Ali Yılmaz (#20231048)' : (desk.user || 'Kullanıcı Ayrıldı');
       }
 
-      document.getElementById('modal-desk-features').innerText = desk.hasPower ? '220V Priz &bull; Type-C PD Hızlı Şarj' : 'Doğal Işık &bull; Standart Çalışma Masası';
+      document.getElementById('modal-desk-features').innerText = desk.hasPower
+        ? '220V Priz • Type-C PD Hızlı Şarj'
+        : 'Doğal Işık • Standart Çalışma Masası';
 
       if (desk.status === 'ghost_warning') {
         timerRow.classList.remove('hidden');
@@ -2025,13 +2110,14 @@
       if (type === 'desk') {
         const targetDesk = desks.find(d => d.id === id);
         if (targetDesk) {
+          // Sadece boş bir masaya check-in yapılabilir (dolu masaya ikinci check-in reddedilir).
+          if (targetDesk.status !== 'available' && !(studentSession.isSeated && studentSession.deskId === id)) {
+            showToast(`${id} numaralı masa müsait değil. Check-in yapılamadı.`, 'error');
+            return;
+          }
+
           if (studentSession.isSeated && studentSession.deskId !== id) {
-            const oldDesk = desks.find(d => d.id === studentSession.deskId);
-            if (oldDesk) {
-              oldDesk.status = 'available';
-              oldDesk.user = null;
-              oldDesk.breakTime = 0;
-            }
+            releaseDeskEntity(desks.find(d => d.id === studentSession.deskId));
           }
 
           targetDesk.status = 'occupied';
@@ -2070,7 +2156,7 @@
       const desk = desks.find(d => d.id === studentSession.deskId);
 
       if (studentSession.inBreak) {
-        studentSession.breakSecondsRemaining = 900;
+        // Mola süresinin tek kaynağı desk.breakTime'dır; ayrı bir sayaç tutulmaz.
         if (desk) {
           desk.status = 'ghost_warning';
           desk.breakTime = 900;
@@ -2097,22 +2183,9 @@
       playSound('warning');
 
       const deskId = studentSession.deskId;
-      const desk = desks.find(d => d.id === deskId);
-
-      if (desk) {
-        desk.status = 'available';
-        desk.user = null;
-        desk.breakTime = 0;
-      }
-
-      ghostLogs.unshift({
-        id: Date.now(),
-        time: new Date().toLocaleTimeString('tr-TR', { hour: '2-digit', minute: '2-digit' }),
-        desk: deskId,
-        user: '20231048',
-        note: '15 dk mola süresi aşıldığı için UniPass otomasyonu tarafından otomatik serbest bırakıldı.'
-      });
-      renderGhostLogs();
+      releaseDeskEntity(desks.find(d => d.id === deskId));
+      addGhostLog(deskId, '20231048', '15 dk mola süresi aşıldığı için UniPass otomasyonu tarafından otomatik serbest bırakıldı.');
+      closeDeskModalIfShowing(deskId);
 
       studentSession.isSeated = false;
       studentSession.inBreak = false;
@@ -2128,18 +2201,18 @@
       playSound('warning');
       const desk = desks.find(d => d.id === deskId);
       if (desk) {
-        desk.status = 'available';
-        desk.user = null;
-        desk.breakTime = 0;
+        releaseDeskEntity(desk);
+        addGhostLog(deskId, 'Görevli Müdahalesi', 'Görevli tarafından hayalet işgal sonlandırıldı ve masa sisteme geri kazandırıldı.');
 
-        ghostLogs.unshift({
-          id: Date.now(),
-          time: new Date().toLocaleTimeString('tr-TR', { hour: '2-digit', minute: '2-digit' }),
-          desk: deskId,
-          user: 'Görevli Müdahalesi',
-          note: 'Görevli tarafından hayalet işgal sonlandırıldı ve masa sisteme geri kazandırıldı.'
-        });
-        renderGhostLogs();
+        // Masamız görevli tarafından boşaltıldıysa oturum da sıfırlanmalı.
+        if (studentSession.isSeated && studentSession.deskId === deskId) {
+          studentSession.isSeated = false;
+          studentSession.inBreak = false;
+          studentSession.deskId = null;
+          updateActiveSessionBanner();
+        }
+
+        closeDeskModalIfShowing(deskId);
         renderDesks();
         showToast(`${deskId} masası başarıyla boşaltıldı ve sisteme eklendi.`, 'success');
       }
@@ -2147,17 +2220,14 @@
 
     function checkoutStudentSession() {
       if (!studentSession.isSeated) return;
-      const desk = desks.find(d => d.id === studentSession.deskId);
-      if (desk) {
-        desk.status = 'available';
-        desk.user = null;
-        desk.breakTime = 0;
-      }
+      const deskId = studentSession.deskId;
+      releaseDeskEntity(desks.find(d => d.id === deskId));
 
       studentSession.isSeated = false;
       studentSession.inBreak = false;
       studentSession.deskId = null;
 
+      closeDeskModalIfShowing(deskId);
       updateActiveSessionBanner();
       renderDesks();
       showToast('Masadan başarıyla ayrıldınız (Check-Out tamamlandı). Teşekkürler!', 'info');
@@ -2240,11 +2310,11 @@
 
         const tr = document.createElement('tr');
         tr.innerHTML = `
-          <td class="font-mono font-bold text-slate-800">${s.id}</td>
-          <td class="font-semibold text-slate-800">${s.name}</td>
-          <td class="hidden sm:table-cell text-slate-600">${s.dept}</td>
-          <td class="font-mono text-slate-700">${s.time}</td>
-          <td class="hidden md:table-cell text-slate-500 text-[11px]">${s.method}</td>
+          <td class="font-mono font-bold text-slate-800">${escapeHtml(s.id)}</td>
+          <td class="font-semibold text-slate-800">${escapeHtml(s.name)}</td>
+          <td class="hidden sm:table-cell text-slate-600">${escapeHtml(s.dept)}</td>
+          <td class="font-mono text-slate-700">${escapeHtml(s.time)}</td>
+          <td class="hidden md:table-cell text-slate-500 text-[11px]">${escapeHtml(s.method)}</td>
           <td>${statusBadge}</td>
           <td class="text-right">
             <button onclick="toggleStudentAttendanceStatus(${idx})" title="Durumu Değiştir" class="win7-btn text-[10px] !py-0.5 !px-1.5">
@@ -2258,14 +2328,22 @@
       document.getElementById('stat-attended-count').innerText = attended;
       document.getElementById('stat-excused-count').innerText = excused;
       document.getElementById('stat-absent-count').innerText = absent;
+      document.getElementById('stat-roster-count').innerText = attendanceList.length;
       document.getElementById('proj-attended-count').innerText = `${attended} / ${attendanceList.length}`;
     }
 
     function toggleStudentAttendanceStatus(index) {
       const s = attendanceList[index];
-      if (s.status === 'attended') s.status = 'excused';
-      else if (s.status === 'excused') s.status = 'absent';
-      else {
+      if (s.status === 'attended') {
+        s.status = 'excused';
+        // attended'tan çıkarken eski katılım izleri temizlenir.
+        s.time = '—';
+        s.method = 'Raporlu';
+      } else if (s.status === 'excused') {
+        s.status = 'absent';
+        s.time = '—';
+        s.method = '—';
+      } else {
         s.status = 'attended';
         s.time = new Date().toLocaleTimeString('tr-TR', { hour: '2-digit', minute: '2-digit' });
         s.method = 'Manuel (Öğr. Üyesi)';
@@ -2277,19 +2355,25 @@
 
     function addNewStudentPrompt() {
       const name = prompt('Eklenecek Öğrenci Adı Soyadı:');
-      if (!name) return;
+      if (!name || !name.trim()) return;
       const no = prompt('Öğrenci Numarası (örn: 20239900):', '202399' + Math.floor(Math.random() * 90 + 10));
-      
+      if (no === null) return; // kullanıcı iptal etti
+      const studentId = no.trim();
+      if (!studentId) {
+        showToast('Öğrenci numarası boş olamaz. Ekleme iptal edildi.', 'error');
+        return;
+      }
+
       attendanceList.unshift({
-        id: no,
-        name: name,
+        id: studentId,
+        name: name.trim(),
         dept: 'Bilgisayar Müh.',
         time: new Date().toLocaleTimeString('tr-TR', { hour: '2-digit', minute: '2-digit' }),
         method: 'Manuel (Öğr. Üyesi)',
         status: 'attended'
       });
       renderAttendanceTable();
-      showToast(`${name} listeye eklendi ve derse katıldı olarak işaretlendi.`, 'success');
+      showToast(`${name.trim()} listeye eklendi ve derse katıldı olarak işaretlendi.`, 'success');
     }
 
     function lockAndApproveAttendance() {
@@ -2361,10 +2445,10 @@
         item.className = 'p-2.5 rounded bg-white border border-[#ccd7e2] text-xs space-y-1 shadow-sm';
         item.innerHTML = `
           <div class="flex items-center justify-between">
-            <span class="font-bold text-slate-800">${issue.type} &bull; <span class="text-blue-700 font-normal">${issue.loc}</span></span>
+            <span class="font-bold text-slate-800">${escapeHtml(issue.type)} • <span class="text-blue-700 font-normal">${escapeHtml(issue.loc)}</span></span>
             ${statusTag}
           </div>
-          <p class="text-[11px] text-slate-600">${issue.desc}</p>
+          <p class="text-[11px] text-slate-600">${escapeHtml(issue.desc)}</p>
           <div class="flex items-center justify-end space-x-2 pt-1">
             ${issue.status !== 'resolved' ? `
               <button onclick="resolveIssue(${idx})" class="win7-btn text-[10px] !py-0.5 !px-2">
@@ -2398,9 +2482,13 @@
     }
 
     function submitNewIssue() {
-      const loc = document.getElementById('new-issue-location').value;
+      const loc = document.getElementById('new-issue-location').value.trim();
       const type = document.getElementById('new-issue-type').value;
-      const desc = document.getElementById('new-issue-desc').value || 'Kullanıcı tarafından bildirilen teknik arıza.';
+      const desc = document.getElementById('new-issue-desc').value.trim() || 'Kullanıcı tarafından bildirilen teknik arıza.';
+      if (!loc) {
+        showToast('Arıza konumu boş olamaz. Kayıt oluşturulmadı.', 'error');
+        return;
+      }
 
       issuesList.unshift({
         id: Date.now(),
@@ -2424,33 +2512,29 @@
         if (studentSession.isSeated) {
           const diff = Math.floor((Date.now() - studentSession.startTime) / 1000);
           document.getElementById('session-elapsed').innerText = formatHMS(diff);
-
-          if (studentSession.inBreak) {
-            studentSession.breakSecondsRemaining--;
-            if (studentSession.breakSecondsRemaining <= 0) {
-              simulateGhostTimeout();
-            } else {
-              document.getElementById('break-countdown').innerText = formatSeconds(studentSession.breakSecondsRemaining);
-            }
-          }
         }
 
+        // Mola/ghost geri sayımının TEK kaynağı desk.breakTime'dır.
         desks.forEach(d => {
-          if (d.status === 'ghost_warning' && d.breakTime > 0) {
-            d.breakTime--;
+          if (d.status !== 'ghost_warning' || d.breakTime <= 0) return;
+
+          d.breakTime--;
+
+          const isMyBreak = studentSession.isSeated && studentSession.inBreak && studentSession.deskId === d.id;
+          if (isMyBreak) {
             if (d.breakTime <= 0) {
-              d.status = 'available';
-              d.user = null;
-              ghostLogs.unshift({
-                id: Date.now(),
-                time: new Date().toLocaleTimeString('tr-TR', { hour: '2-digit', minute: '2-digit' }),
-                desk: d.id,
-                user: 'Sistem',
-                note: '15 dk mola süresi tamamlandı. Masa otomatik olarak yeni kullanıma açıldı.'
-              });
-              renderGhostLogs();
-              renderDesks();
+              simulateGhostTimeout(); // kendi molamız: toast + log + oturum sıfırlama
+            } else {
+              document.getElementById('break-countdown').innerText = formatSeconds(d.breakTime);
             }
+            return;
+          }
+
+          if (d.breakTime <= 0) {
+            releaseDeskEntity(d);
+            addGhostLog(d.id, 'Sistem', '15 dk mola süresi tamamlandı. Masa otomatik olarak yeni kullanıma açıldı.');
+            closeDeskModalIfShowing(d.id);
+            renderDesks();
           }
         });
       }, 1000);
@@ -2499,7 +2583,7 @@
           </span>
           <span class="text-slate-400 hover:text-slate-700 cursor-pointer font-normal text-xs" onclick="this.parentElement.parentElement.remove()">✕</span>
         </div>
-        <div class="text-[11px] text-slate-700 leading-snug">${message}</div>
+        <div class="text-[11px] text-slate-700 leading-snug">${escapeHtml(message)}</div>
       `;
 
       container.appendChild(toast);
